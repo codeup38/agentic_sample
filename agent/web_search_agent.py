@@ -5,8 +5,6 @@ from pathlib import Path
 from typing import Any, Dict, List
 from urllib.parse import urlparse
 
-from google.adk.agents import LlmAgent
-
 from agent.tool.slack_mcp_tool import slack_post_message
 from mcp_local.client import call_mcp_tool
 from system_logger import log_event, log_exception
@@ -322,10 +320,12 @@ def fetch_web_page_with_mcp(url: str, max_chars: int = DEFAULT_FETCH_MAX_CHARS) 
         raise
 
 
-web_search_agent = LlmAgent(
-    name="WebSearchAnalyst",
-    model="gemini-2.0-flash",
-    instruction=(
+web_search_agent = {
+    "name": "WebSearchAnalyst",
+    "type": "local",
+    "model": "gpt-5.3-codex",
+    "description": "Internet search and web-page evidence summarization via MCP tools.",
+    "instruction": (
         "You are a web research specialist.\n\n"
         "Specialization-first policy: web/article/news evidence is your primary responsibility.\n"
         "You decide search intent, query strategy, and relevance criteria yourself.\n"
@@ -347,12 +347,23 @@ web_search_agent = LlmAgent(
         "   - `Additional Needs:` followed by bullet lines in format `[TargetAgentName] request`.\n"
         "11) Keep tool usage bounded: at most 2 search rounds and at most 8 fetched pages."
     ),
-    tools=[
+    "tools": [
         search_web_candidates_with_mcp,
         fetch_web_page_with_mcp,
         slack_post_message,
     ],
-)
+    "tool_functions": {
+        "search_web_candidates_with_mcp": search_web_candidates_with_mcp,
+        "fetch_web_page_with_mcp": fetch_web_page_with_mcp,
+        "slack_post_message": slack_post_message,
+    },
+    "capabilities": [
+        "web_search",
+        "web_summary",
+        "fact_check",
+        "slack_post",
+    ],
+}
 
 
 __all__ = [

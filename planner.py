@@ -1,91 +1,48 @@
 ﻿from __future__ import annotations
 
-import asyncio
 import json
 import re
-import threading
 from typing import Any, Dict, List
 
-from google.adk.agents import LlmAgent
-from google.adk.runners import InMemoryRunner
-from google.genai import types
-
+from llm.provider import LLMProvider
 from system_logger import log_event, log_exception
 
 
-def _run_coroutine_sync(coro: Any) -> Any:
+def _run_agent_prompt(
+    *,
+    provider: LLMProvider,
+    main_agent: Dict[str, Any],
+    prompt: str,
+    task: str,
+    model_name: str,
+    reasoning_effort: str,
+    timeout_sec: int | None = None,
+) -> str:
     """
-    Run an async coroutine from sync code.
-
-    - If no event loop is running in this thread, use asyncio.run.
-    - If an event loop is already running, run in a separate thread.
+    Run orchestrator generation request through provider abstraction.
     """
-    try:
-        asyncio.get_running_loop()
-    except RuntimeError:
-        return asyncio.run(coro)
-
-    result: Any = None
-    error: Exception | None = None
-
-    def _target() -> None:
-        nonlocal result, error
-        try:
-            result = asyncio.run(coro)
-        except Exception as e:  # pragma: no cover
-            error = e
-
-    thread = threading.Thread(target=_target, daemon=True)
-    thread.start()
-    thread.join()
-
-    if error is not None:
-        raise error
-    return result
-
-
-async def _async_run_agent_prompt(agent: LlmAgent, prompt: str, task: str) -> str:
-    runner = InMemoryRunner(agent=agent, app_name="main-planner")
+    system_instruction = str(main_agent.get("instruction", "")).strip()
     log_event(
         "planner",
         "prompt_dispatched",
         {
             "task": task,
-            "agent_name": getattr(agent, "name", "unknown"),
+            "agent_name": str(main_agent.get("name", "unknown")),
             "prompt": prompt,
         },
         direction="outbound",
     )
     try:
-        session = await runner.session_service.create_session(
-            app_name=runner.app_name,
-            user_id="planner-user",
-        )
-        new_message = types.Content(role="user", parts=[types.Part(text=prompt)])
-
-        chunks: List[str] = []
-        async for event in runner.run_async(
-            user_id=session.user_id,
-            session_id=session.id,
-            new_message=new_message,
-        ):
-            author = str(getattr(event, "author", "unknown"))
-            if event.content and event.content.parts:
-                text = "".join(part.text or "" for part in event.content.parts).strip()
-                if text:
-                    chunks.append(text)
-                    log_event(
-                        "planner",
-                        "agent_message_chunk",
-                        {
-                            "task": task,
-                            "author": author,
-                            "text": text,
-                        },
-                        direction="inbound",
-                    )
-
-        result = "\n".join(chunks).strip()
+        role_messages = [
+            {"role": "system", "content": system_instruction},
+            {"role": "user", "content": prompt},
+        ]
+        result = provider.generate(
+            role_messages=role_messages,
+            model_name=model_name,
+            reasoning_effort=reasoning_effort,
+            timeout_sec=timeout_sec,
+        ).text
         log_event(
             "planner",
             "prompt_completed",
@@ -98,17 +55,10 @@ async def _async_run_agent_prompt(agent: LlmAgent, prompt: str, task: str) -> st
             "planner",
             "prompt_failed",
             e,
-            {"task": task, "agent_name": getattr(agent, "name", "unknown")},
+            {"task": task, "agent_name": str(main_agent.get("name", "unknown"))},
         )
         raise
-    finally:
-        await runner.close()
 
-
-def _run_agent_prompt(agent: LlmAgent, prompt: str, task: str) -> str:
-    return str(
-        _run_coroutine_sync(_async_run_agent_prompt(agent=agent, prompt=prompt, task=task))
-    )
 
 
 def _extract_json_object(text: str) -> Dict[str, Any] | None:
@@ -591,11 +541,16 @@ def _fallback_collaboration_plan(
 
 
 def _derive_routing_hint(
-    main_agent: LlmAgent,
+    *,
+    provider: LLMProvider,
+    main_agent: Dict[str, Any],
     available_agents: List[Dict[str, Any]],
     user_input: str,
     conversation_history: str,
     raw_plan: str,
+    model_name: str,
+    reasoning_effort: str,
+    timeout_sec: int | None = None,
 ) -> Dict[str, Any]:
     if not available_agents:
         log_event("planner", "routing_hint_skipped", {"reason": "no_available_agents"})
@@ -627,7 +582,15 @@ def _derive_routing_hint(
         f"Available agents:\n{agents_desc}\n"
     )
 
-    raw = _run_agent_prompt(main_agent, routing_prompt, task="routing_hint")
+    raw = _run_agent_prompt(
+        provider=provider,
+        main_agent=main_agent,
+        prompt=routing_prompt,
+        task="routing_hint",
+        model_name=model_name,
+        reasoning_effort=reasoning_effort,
+        timeout_sec=timeout_sec,
+    )
     parsed = _extract_json_object(raw)
     normalized = _normalize_routing_hint(parsed, available_agents)
     return _expand_routing_hint_for_accuracy(
@@ -639,12 +602,17 @@ def _derive_routing_hint(
 
 
 def _derive_collaboration_plan(
-    main_agent: LlmAgent,
+    *,
+    provider: LLMProvider,
+    main_agent: Dict[str, Any],
     available_agents: List[Dict[str, Any]],
     user_input: str,
     conversation_history: str,
     raw_plan: str,
     routing_hint: Dict[str, Any],
+    model_name: str,
+    reasoning_effort: str,
+    timeout_sec: int | None = None,
 ) -> Dict[str, Any]:
     if not available_agents:
         log_event("planner", "collaboration_plan_skipped", {"reason": "no_available_agents"})
@@ -688,7 +656,15 @@ def _derive_collaboration_plan(
         f"Available agents:\n{agents_desc}\n"
     )
 
-    raw = _run_agent_prompt(main_agent, collaboration_prompt, task="collaboration_plan")
+    raw = _run_agent_prompt(
+        provider=provider,
+        main_agent=main_agent,
+        prompt=collaboration_prompt,
+        task="collaboration_plan",
+        model_name=model_name,
+        reasoning_effort=reasoning_effort,
+        timeout_sec=timeout_sec,
+    )
     parsed = _extract_json_object(raw)
     normalized = _normalize_collaboration_plan(parsed, available_agents)
     normalized = _ensure_selected_agents_covered(
@@ -709,9 +685,14 @@ def _derive_collaboration_plan(
 
 
 def plan_with_main_agent(
-    main_agent: LlmAgent,
+    *,
+    provider: LLMProvider,
+    main_agent: Dict[str, Any],
     available_agents: List[Dict[str, Any]],
     context: Dict[str, Any],
+    model_name: str,
+    reasoning_effort: str,
+    timeout_sec: int | None = None,
 ) -> Dict[str, Any]:
     """
     Build an execution plan text with the main LLM agent.
@@ -745,21 +726,37 @@ def plan_with_main_agent(
         f"Available agents:\n{agents_desc}\n"
     )
 
-    raw_plan = _run_agent_prompt(main_agent, planning_prompt, task="planning")
+    raw_plan = _run_agent_prompt(
+        provider=provider,
+        main_agent=main_agent,
+        prompt=planning_prompt,
+        task="planning",
+        model_name=model_name,
+        reasoning_effort=reasoning_effort,
+        timeout_sec=timeout_sec,
+    )
     routing_hint = _derive_routing_hint(
+        provider=provider,
         main_agent=main_agent,
         available_agents=available_agents,
         user_input=user_input,
         conversation_history=conversation_history,
         raw_plan=raw_plan,
+        model_name=model_name,
+        reasoning_effort=reasoning_effort,
+        timeout_sec=timeout_sec,
     )
     collaboration_plan = _derive_collaboration_plan(
+        provider=provider,
         main_agent=main_agent,
         available_agents=available_agents,
         user_input=user_input,
         conversation_history=conversation_history,
         raw_plan=raw_plan,
         routing_hint=routing_hint,
+        model_name=model_name,
+        reasoning_effort=reasoning_effort,
+        timeout_sec=timeout_sec,
     )
     result = {
         "raw_plan": raw_plan,

@@ -6,8 +6,6 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List
 
-from google.adk.agents import LlmAgent
-
 from agent.tool.slack_mcp_tool import slack_post_message
 from mcp_local.client import call_mcp_tool
 from system_logger import log_event, log_exception
@@ -813,10 +811,12 @@ def query_paper_memory(
         raise
 
 
-research_agent = LlmAgent(
-    name="PaperAnalyst",
-    model="gemini-2.0-flash",
-    instruction=(
+research_agent = {
+    "name": "PaperAnalyst",
+    "type": "local",
+    "model": "gpt-5.3-codex",
+    "description": "Paper search, fast memory indexing, and follow-up QA over local PDF corpus.",
+    "instruction": (
         "You are a paper analysis specialist.\n"
         "Specialization-first policy: if the task is paper/research/PDF related, you should lead it.\n"
         "Use MCP tools to find relevant papers and summarize key points clearly.\n"
@@ -840,14 +840,28 @@ research_agent = LlmAgent(
         "   - `Additional Needs:` followed by bullet lines in format `[TargetAgentName] request`.\n"
         "6) Keep response concise and actionable."
     ),
-    tools=[
+    "tools": [
         scrape_papers_with_mcp,
         load_paper_memory_with_mcp,
         expand_paper_memory_with_mcp,
         query_paper_memory,
         slack_post_message,
     ],
-)
+    "tool_functions": {
+        "scrape_papers_with_mcp": scrape_papers_with_mcp,
+        "load_paper_memory_with_mcp": load_paper_memory_with_mcp,
+        "expand_paper_memory_with_mcp": expand_paper_memory_with_mcp,
+        "query_paper_memory": query_paper_memory,
+        "slack_post_message": slack_post_message,
+    },
+    "capabilities": [
+        "paper_search",
+        "paper_summary",
+        "paper_fulltext_memory",
+        "paper_memory_query",
+        "slack_post",
+    ],
+}
 
 
 __all__ = [

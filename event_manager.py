@@ -4,16 +4,16 @@ import asyncio
 import importlib
 import json
 import os
-import re
 import threading
+import re
 from typing import Any, Dict, List
 from uuid import uuid4
 
 import httpx
 from a2a.client import A2ACardResolver, A2AClient
 from a2a.types import MessageSendParams, SendMessageRequest
-from google.adk.runners import InMemoryRunner
-from google.genai import types
+
+from llm.provider import LLMProvider
 
 from system_logger import log_event, log_exception
 
@@ -67,35 +67,40 @@ def _is_local_agent(agent_meta: Dict[str, Any]) -> bool:
     return agent_meta.get("type") == "local"
 
 
-def _run_coroutine_sync(coro: Any) -> Any:
-    """
-    Run a coroutine from sync code.
-
-    - If no running loop exists in this thread: use asyncio.run.
-    - If a loop already exists: run in a dedicated thread.
-    """
-    try:
-        asyncio.get_running_loop()
-    except RuntimeError:
-        return asyncio.run(coro)
-
-    result: Any = None
-    error: Exception | None = None
-
-    def _target() -> None:
-        nonlocal result, error
-        try:
-            result = asyncio.run(coro)
-        except Exception as e:  # pragma: no cover
-            error = e
-
-    thread = threading.Thread(target=_target, daemon=True)
-    thread.start()
-    thread.join()
-
-    if error is not None:
-        raise error
-    return result
+def _run_orchestrator_prompt(
+    *,
+    provider: LLMProvider,
+    agent_meta: Dict[str, Any],
+    task: str,
+    prompt: str,
+    model_name: str,
+    reasoning_effort: str,
+    timeout_sec: int | None = None,
+) -> str:
+    instruction = str(agent_meta.get("instruction", "")).strip() or "You are the main coordinator."
+    messages = [
+        {"role": "system", "content": instruction},
+        {"role": "user", "content": prompt},
+    ]
+    log_event(
+        "event_manager.orchestrator",
+        "prompt_dispatched",
+        {"task": task, "agent": str(agent_meta.get("name", "unknown")), "model": model_name},
+        direction="outbound",
+    )
+    response = provider.generate(
+        role_messages=messages,
+        model_name=model_name,
+        reasoning_effort=reasoning_effort,
+        timeout_sec=timeout_sec,
+    )
+    log_event(
+        "event_manager.orchestrator",
+        "prompt_completed",
+        {"task": task, "agent": str(agent_meta.get("name", "unknown")), "model": model_name},
+        direction="inbound",
+    )
+    return str(response.text).strip()
 
 
 def _extract_json_object(text: str) -> Dict[str, Any] | None:
@@ -243,6 +248,31 @@ async def _async_call_a2a_agent(
             direction="inbound",
         )
         return dumped
+
+
+def _run_coroutine_sync(coro):
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        return asyncio.run(coro)
+
+    result: Any = None
+    error: Exception | None = None
+
+    def _target() -> None:
+        nonlocal result, error
+        try:
+            result = asyncio.run(coro)
+        except Exception as e:  # pragma: no cover
+            error = e
+
+    thread = threading.Thread(target=_target, daemon=True)
+    thread.start()
+    thread.join()
+
+    if error is not None:
+        raise error
+    return result
 
 
 def _collect_text_fragments_from_payload(value: Any, out: List[str]) -> None:
@@ -577,178 +607,259 @@ def _select_executable_agents(
     return fallback
 
 
-async def _async_run_local_agent(
-    agent_obj: Any,
-    agent_name: str,
-    user_input: str,
-) -> Dict[str, Any]:
-    log_event(
-        "event_manager.local_agent",
-        "execution_started",
-        {"agent": agent_name, "user_input": user_input},
-        direction="outbound",
-    )
-    runner = InMemoryRunner(agent=agent_obj, app_name=f"local-{agent_name or 'agent'}")
-    try:
-        session = await runner.session_service.create_session(
-            app_name=runner.app_name,
-            user_id="event-manager-user",
-        )
-        new_message = types.Content(role="user", parts=[types.Part(text=user_input)])
+def _extract_local_tool_calls(parsed: Any) -> List[Dict[str, Any]]:
+    if not isinstance(parsed, dict):
+        return []
 
-        chunks: List[str] = []
-        async for event in runner.run_async(
-            user_id=session.user_id,
-            session_id=session.id,
-            new_message=new_message,
-        ):
-            author = str(getattr(event, "author", "unknown"))
-            if event.content and event.content.parts:
-                text = "".join(part.text or "" for part in event.content.parts).strip()
-                if text:
-                    chunks.append(text)
-                    log_event(
-                        "event_manager.local_agent",
-                        "message_chunk",
-                        {"agent": agent_name, "author": author, "text": text},
-                        direction="inbound",
-                    )
+    candidates = parsed.get("tool_calls")
+    if candidates is None:
+        candidates = parsed.get("tool_call")
+    if candidates is None and isinstance(parsed.get("tool"), (dict, str)):
+        candidates = [parsed]
 
-        response_text = "\n".join(chunks).strip() or "(No text response emitted.)"
-        log_event(
-            "event_manager.local_agent",
-            "execution_completed",
-            {"agent": agent_name, "response": response_text},
-            direction="inbound",
-        )
-        return {
-            "ok": True,
-            "agent": agent_name,
-            "response": response_text,
-        }
-    except Exception as e:
-        log_exception(
-            "event_manager.local_agent",
-            "execution_failed",
-            e,
-            {"agent": agent_name, "user_input": user_input},
-        )
-        return {
-            "ok": False,
-            "agent": agent_name,
-            "error": str(e),
-        }
-    finally:
-        await runner.close()
-
-
-async def _async_summarize_collaboration_with_main_agent(
-    main_agent: Any,
-    user_input: str,
-    conversation_history: str,
-    raw_plan: str,
-    results: List[Dict[str, Any]],
-) -> str:
-    runner = InMemoryRunner(agent=main_agent, app_name="main-collaboration-synthesizer")
-    log_event(
-        "event_manager.main_synthesis",
-        "synthesis_started",
-        {
-            "user_input": user_input,
-            "num_results": len(results),
-        },
-        direction="outbound",
-    )
-    try:
-        lines: List[str] = []
-        for item in results:
-            agent_name = str(item.get("agent", "UnknownAgent"))
-            step_idx = item.get("workflow_step")
-            prefix = f"Step {step_idx} - {agent_name}" if isinstance(step_idx, int) else agent_name
-            if item.get("ok"):
-                lines.append(f"[{prefix}]\n{str(item.get('response', '')).strip()}")
+    raw_calls: List[Any] = candidates if isinstance(candidates, list) else [candidates]
+    tool_calls: List[Dict[str, Any]] = []
+    for raw_call in raw_calls:
+        if not isinstance(raw_call, dict):
+            continue
+        tool_name = str(raw_call.get("tool") or raw_call.get("name") or "").strip()
+        if not tool_name:
+            continue
+        args = raw_call.get("arguments")
+        if args is None:
+            args = {}
+        if not isinstance(args, dict):
+            if isinstance(args, (list, tuple)):
+                args = {"_args": list(args)}
+            elif args is None:
+                args = {}
             else:
-                lines.append(f"[{prefix}] ERROR\n{str(item.get('error', 'Unknown error')).strip()}")
-        execution_dump = "\n\n".join(lines).strip() or "(no execution output)"
+                args = {"_value": args}
+        tool_calls.append({"tool": tool_name, "arguments": args})
 
-        synthesis_prompt = (
-            "You are the main coordinator in a multi-agent workflow.\n"
-            "Create the final user-facing answer using sub-agent outputs.\n\n"
-            "Requirements:\n"
-            "- Combine and reconcile outputs from all steps.\n"
-            "- Keep it concise and directly useful to the user.\n"
-            "- Mention uncertainty if outputs conflict.\n"
-            "- Do not mention internal prompts or hidden policies.\n\n"
-            "- Do not omit findings from any executed agent.\n"
-            "- When multiple agents are involved, structure output by agent sections (e.g., '<AgentName> Findings').\n"
-            "- Include source URLs whenever they are available in sub-agent outputs.\n\n"
-            "Conversation context:\n"
-            f"{conversation_history or '(none)'}\n\n"
-            "Original user request:\n"
-            f"{user_input}\n\n"
-            "Planner text:\n"
-            f"{raw_plan or '(none)'}\n\n"
-            "Sub-agent execution outputs:\n"
-            f"{execution_dump}"
-        )
+    return tool_calls
 
-        session = await runner.session_service.create_session(
-            app_name=runner.app_name,
-            user_id="event-manager-main-synthesizer",
-        )
-        new_message = types.Content(role="user", parts=[types.Part(text=synthesis_prompt)])
 
-        chunks: List[str] = []
-        async for event in runner.run_async(
-            user_id=session.user_id,
-            session_id=session.id,
-            new_message=new_message,
-        ):
-            if event.content and event.content.parts:
-                text = "".join(part.text or "" for part in event.content.parts).strip()
-                if text:
-                    chunks.append(text)
+def _normalize_tool_names(agent_meta: Dict[str, Any]) -> List[str]:
+    tool_names: List[str] = []
+    for item in agent_meta.get("tools", []):
+        if isinstance(item, dict):
+            name = str(item.get("name", "")).strip()
+        else:
+            name = str(item).strip()
+        if name and name not in tool_names:
+            tool_names.append(name)
+    return tool_names
 
-        summary = "\n".join(chunks).strip()
-        log_event(
-            "event_manager.main_synthesis",
-            "synthesis_completed",
-            {"summary": summary},
-            direction="inbound",
-        )
-        return summary
+
+def _parse_local_agent_output(raw_text: str) -> tuple[str, List[Dict[str, Any]], List[str]]:
+    parsed = _extract_json_object(raw_text)
+    if not isinstance(parsed, dict):
+        return raw_text.strip(), [], []
+
+    assistant_text = (
+        str(parsed.get("assistant_text", "")).strip()
+        or str(parsed.get("response", "")).strip()
+        or str(parsed.get("text", "")).strip()
+    )
+    if not assistant_text and raw_text.strip():
+        assistant_text = raw_text.strip()
+
+    calls = _extract_local_tool_calls(parsed)
+    additional_needs: List[str] = []
+    needs_raw = parsed.get("additional_needs")
+    if isinstance(needs_raw, list):
+        for item in needs_raw:
+            if not isinstance(item, str):
+                continue
+            need = item.strip()
+            if need:
+                additional_needs.append(need)
+    elif isinstance(needs_raw, str):
+        need = needs_raw.strip()
+        if need:
+            additional_needs.append(need)
+
+    return assistant_text, calls, additional_needs
+
+
+def _get_agent_tool_functions(agent_meta: Dict[str, Any], module_obj: Any) -> Dict[str, Any]:
+    declared = agent_meta.get("tool_functions")
+    if isinstance(declared, dict):
+        return {
+            str(name).strip(): func
+            for name, func in declared.items()
+            if str(name).strip() and callable(func)
+        }
+
+    tool_map: Dict[str, Any] = {}
+    for name in _normalize_tool_names(agent_meta):
+        if hasattr(module_obj, name):
+            value = getattr(module_obj, name)
+            if callable(value):
+                tool_map[name] = value
+    return tool_map
+
+
+def _coerce_tool_arguments(arguments: Any) -> tuple[tuple[Any, ...], Dict[str, Any]]:
+    if arguments is None:
+        return (), {}
+    if isinstance(arguments, dict):
+        return (), arguments
+    if isinstance(arguments, tuple | list):
+        return tuple(arguments), {}
+    return (arguments,), {}
+
+
+def _run_tool_call(tool_name: str, arguments: Any, tool_functions: Dict[str, Any]) -> tuple[bool, str]:
+    tool_fn = tool_functions.get(tool_name)
+    if not tool_fn:
+        return False, f"Tool '{tool_name}' is not available for this agent."
+
+    positional, keywords = _coerce_tool_arguments(arguments)
+    try:
+        if keywords and "_args" in keywords and "_value" not in keywords:
+            positional = tuple(keywords.pop("_args"))
+        result = tool_fn(*positional, **keywords)
+        text = result if isinstance(result, str) else json.dumps(result, ensure_ascii=False, indent=2)
+        return True, str(text)
     except Exception as e:
-        log_exception(
-            "event_manager.main_synthesis",
-            "synthesis_failed",
-            e,
-            {"user_input": user_input},
+        return False, f"Tool '{tool_name}' failed: {e}"
+
+
+def _run_single_local_agent_with_provider(
+    *,
+    provider: LLMProvider,
+    provider_model: str,
+    provider_effort: str,
+    provider_timeout_sec: int | None,
+    agent_meta: Dict[str, Any],
+    module_obj: Any,
+    user_input: str,
+) -> str:
+    tool_names = _normalize_tool_names(agent_meta)
+    tool_list_text = ", ".join(tool_names) if tool_names else "(none)"
+    protocol = (
+        "Output contract: respond in JSON only.\n"
+        "{\n"
+        '  "assistant_text": "final answer for this step (concise and direct)",\n'
+        '  "tool_calls": [\n'
+        "    {\n"
+        '      "tool": "tool_name",\n'
+        '      "arguments": {"arg": "value"}\n'
+        "    }\n"
+        "  ],\n"
+        '  "additional_needs": ["[TargetAgentName] request", "..."]\n'
+        "}\n\n"
+        f"Available tools: {tool_list_text}.\n"
+        "If you need tools, set tool_calls with exact tool names above.\n"
+    )
+    system_prompt = f"{str(agent_meta.get('instruction', '')).strip()}\n\n{protocol}".strip()
+    messages = [
+        {"role": "system", "content": system_prompt},
+        {"role": "user", "content": user_input},
+    ]
+    raw = provider.generate(
+        role_messages=messages,
+        model_name=provider_model,
+        reasoning_effort=provider_effort,
+        timeout_sec=provider_timeout_sec,
+    ).text.strip()
+
+    assistant_text, tool_calls, _parsed_additional_needs = _parse_local_agent_output(raw)
+    tool_functions = _get_agent_tool_functions(agent_meta, module_obj)
+    tool_outputs: List[str] = []
+    executed = []
+
+    if tool_calls:
+        for call in tool_calls[:8]:
+            tool_name = str(call.get("tool", "")).strip()
+            args = call.get("arguments", {})
+            ok, output = _run_tool_call(tool_name=tool_name, arguments=args, tool_functions=tool_functions)
+            executed.append({"tool": tool_name, "ok": ok, "output": output})
+            if ok:
+                tool_outputs.append(f"{tool_name}:\n{output}")
+            else:
+                tool_outputs.append(f"{tool_name}: {output}")
+
+    if tool_outputs:
+        follow_prompt = (
+            f"{user_input}\n\n"
+            "Tool execution results:\n"
+            f"{'\\n'.join(tool_outputs)}\n\n"
+            "Now answer the original step using these results and keep Additional Needs as plain text section.\n"
+            "If no output is useful, clearly state what is missing and request follow-up via Additional Needs.\n"
         )
-        return ""
-    finally:
-        await runner.close()
+        messages = [
+            {"role": "system", "content": str(agent_meta.get("instruction", "")).strip()},
+            {"role": "user", "content": follow_prompt},
+        ]
+        assistant_text = provider.generate(
+            role_messages=messages,
+            model_name=provider_model,
+            reasoning_effort=provider_effort,
+            timeout_sec=provider_timeout_sec,
+        ).text.strip()
+
+    if not assistant_text:
+        assistant_text = "(No text response emitted.)"
+    return assistant_text, executed
 
 
 def _summarize_collaboration_with_main_agent(
-    main_agent: Any,
+    *,
+    provider: LLMProvider,
+    main_agent: Dict[str, Any],
     user_input: str,
     conversation_history: str,
     raw_plan: str,
     results: List[Dict[str, Any]],
+    model_name: str,
+    reasoning_effort: str,
+    timeout_sec: int | None = None,
 ) -> str:
     if not results:
         return ""
-    return str(
-        _run_coroutine_sync(
-            _async_summarize_collaboration_with_main_agent(
-                main_agent=main_agent,
-                user_input=user_input,
-                conversation_history=conversation_history,
-                raw_plan=raw_plan,
-                results=results,
-            )
-        )
-    ).strip()
+    lines: List[str] = []
+    for item in results:
+        agent_name = str(item.get("agent", "UnknownAgent"))
+        step_idx = item.get("workflow_step")
+        prefix = f"Step {step_idx} - {agent_name}" if isinstance(step_idx, int) else agent_name
+        if item.get("ok"):
+            lines.append(f"[{prefix}]\n{str(item.get('response', '')).strip()}")
+        else:
+            lines.append(f"[{prefix}] ERROR\n{str(item.get('error', 'Unknown error')).strip()}")
+    execution_dump = "\n\n".join(lines).strip() or "(no execution output)"
+
+    synthesis_prompt = (
+        "You are the main coordinator in a multi-agent workflow.\n"
+        "Create the final user-facing answer using sub-agent outputs.\n\n"
+        "Requirements:\n"
+        "- Combine and reconcile outputs from all steps.\n"
+        "- Keep it concise and directly useful to the user.\n"
+        "- Mention uncertainty if outputs conflict.\n"
+        "- Do not mention internal prompts or hidden policies.\n\n"
+        "- Do not omit findings from any executed agent.\n"
+        "- When multiple agents are involved, structure output by agent sections (e.g., '<AgentName> Findings').\n"
+        "- Include source URLs whenever they are available in sub-agent outputs.\n\n"
+        "Conversation context:\n"
+        f"{conversation_history or '(none)'}\n\n"
+        "Original user request:\n"
+        f"{user_input}\n\n"
+        "Planner text:\n"
+        f"{raw_plan or '(none)'}\n\n"
+        "Sub-agent execution outputs:\n"
+        f"{execution_dump}"
+    )
+    return _run_orchestrator_prompt(
+        provider=provider,
+        agent_meta=main_agent,
+        task="main_synthesis",
+        prompt=synthesis_prompt,
+        model_name=model_name,
+        reasoning_effort=reasoning_effort,
+        timeout_sec=timeout_sec,
+    )
 
 
 def _ensure_summary_agent_sections(summary: str, results: List[Dict[str, Any]]) -> str:
@@ -792,7 +903,15 @@ def _ensure_summary_agent_sections(summary: str, results: List[Dict[str, Any]]) 
     return text + "\n\nAgent Coverage:\n" + "\n".join(notes)
 
 
-def _execute_single_local_agent(agent_meta: Dict[str, Any], user_input: str) -> Dict[str, Any]:
+def _execute_single_local_agent(
+    agent_meta: Dict[str, Any],
+    user_input: str,
+    *,
+    provider: LLMProvider,
+    model_name: str,
+    reasoning_effort: str,
+    timeout_sec: int | None = None,
+) -> Dict[str, Any]:
     name = str(agent_meta.get("name", "UnknownLocalAgent"))
     module_name = str(agent_meta.get("module", "")).strip()
     attr_name = str(agent_meta.get("attr", "")).strip()
@@ -844,10 +963,34 @@ def _execute_single_local_agent(agent_meta: Dict[str, Any], user_input: str) -> 
         }
 
     agent_obj = getattr(module, attr_name)
+    if not isinstance(agent_obj, dict):
+        return {
+            "ok": False,
+            "agent": name,
+            "error": f"Attribute '{attr_name}' in '{module_name}' is not a valid agent metadata object.",
+        }
+
     try:
-        result = _run_coroutine_sync(
-            _async_run_local_agent(agent_obj=agent_obj, agent_name=name, user_input=user_input)
+        response_text, executed_calls = _run_single_local_agent_with_provider(
+            provider=provider,
+            provider_model=model_name,
+            provider_effort=reasoning_effort,
+            provider_timeout_sec=timeout_sec,
+            agent_meta=agent_obj,
+            module_obj=module,
+            user_input=user_input,
         )
+        result: Dict[str, Any] = {
+            "ok": True,
+            "agent": name,
+            "response": response_text,
+            "tool_calls": executed_calls,
+        }
+        if executed_calls:
+            result["tool_call_count"] = len(executed_calls)
+            result["tool_output_preview"] = [
+                {"tool": str(item.get("tool", "")), "ok": bool(item.get("ok"))} for item in executed_calls
+            ]
         log_event("event_manager.local_agent", "execution_returned", {"agent": name, "result": result})
         return result
     except Exception as e:
@@ -864,9 +1007,24 @@ def _execute_single_local_agent(agent_meta: Dict[str, Any], user_input: str) -> 
         }
 
 
-def _execute_single_agent(agent_meta: Dict[str, Any], user_input: str) -> Dict[str, Any]:
+def _execute_single_agent(
+    agent_meta: Dict[str, Any],
+    user_input: str,
+    *,
+    provider: LLMProvider,
+    subagent_model: str,
+    subagent_reasoning_effort: str,
+    provider_timeout_sec: int | None = None,
+) -> Dict[str, Any]:
     if _is_local_agent(agent_meta):
-        return _execute_single_local_agent(agent_meta, user_input)
+        return _execute_single_local_agent(
+            agent_meta=agent_meta,
+            user_input=user_input,
+            provider=provider,
+            model_name=subagent_model,
+            reasoning_effort=subagent_reasoning_effort,
+            timeout_sec=provider_timeout_sec,
+        )
     if _is_a2a_agent(agent_meta):
         return _execute_single_a2a_agent(agent_meta, user_input)
 
@@ -1382,9 +1540,50 @@ def _build_collaboration_step_input(
     )
 
 
-async def _async_review_collaboration_progress_with_main_agent(
+def _build_agent_review_context(
+    available_agents: List[Dict[str, Any]],
+    activated_agent_cards: List[Dict[str, Any]],
+) -> str:
+    lines: List[str] = []
+    for agent in available_agents:
+        name = str(agent.get("name", "UnknownAgent"))
+        desc = str(agent.get("description", "")).strip()
+        caps = ", ".join(str(c) for c in agent.get("capabilities", []))
+        tool_entries: List[str] = []
+        for tool in agent.get("tools", []):
+            if isinstance(tool, dict):
+                tool_name = str(tool.get("name", "")).strip()
+                tool_desc = str(tool.get("description", "")).strip()
+                if tool_name and tool_desc:
+                    tool_entries.append(f"{tool_name}: {tool_desc}")
+                elif tool_name:
+                    tool_entries.append(tool_name)
+            elif isinstance(tool, str):
+                token = tool.strip()
+                if token:
+                    tool_entries.append(token)
+        tools_text = "; ".join(tool_entries) if tool_entries else "(not provided)"
+        instruction_preview = str(agent.get("instruction_preview", "")).strip() or "(not provided)"
+        lines.append(
+            f"- name: {name}\n"
+            f"  description: {desc}\n"
+            f"  capabilities: {caps}\n"
+            f"  tools: {tools_text}\n"
+            f"  instruction_preview: {instruction_preview}"
+        )
+
+    agents_desc = "\n".join(lines) or "(none)"
+    activated_cards_text = _format_agent_card_snapshots(activated_agent_cards)
+    return (
+        f"{agents_desc}\n\n"
+        f"Activated agent cards so far:\n{activated_cards_text}"
+    )
+
+
+def _review_collaboration_progress_with_main_agent(
     *,
-    main_agent: Any,
+    provider: LLMProvider,
+    main_agent: Dict[str, Any] | Any,
     available_agents: List[Dict[str, Any]],
     activated_agent_cards: List[Dict[str, Any]],
     user_input: str,
@@ -1394,8 +1593,10 @@ async def _async_review_collaboration_progress_with_main_agent(
     latest_result: Dict[str, Any],
     pending_steps: List[Dict[str, Any]],
     open_needs: List[str],
+    model_name: str,
+    reasoning_effort: str,
+    timeout_sec: int | None = None,
 ) -> Dict[str, Any]:
-    runner = InMemoryRunner(agent=main_agent, app_name="main-collaboration-replanner")
     log_event(
         "event_manager.collaboration",
         "replan_review_started",
@@ -1407,35 +1608,10 @@ async def _async_review_collaboration_progress_with_main_agent(
         direction="outbound",
     )
     try:
-        lines: List[str] = []
-        for agent in available_agents:
-            name = str(agent.get("name", "UnknownAgent"))
-            desc = str(agent.get("description", "")).strip()
-            caps = ", ".join(str(c) for c in agent.get("capabilities", []))
-            tool_entries: List[str] = []
-            for tool in agent.get("tools", []):
-                if isinstance(tool, dict):
-                    tool_name = str(tool.get("name", "")).strip()
-                    tool_desc = str(tool.get("description", "")).strip()
-                    if tool_name and tool_desc:
-                        tool_entries.append(f"{tool_name}: {tool_desc}")
-                    elif tool_name:
-                        tool_entries.append(tool_name)
-                elif isinstance(tool, str):
-                    token = tool.strip()
-                    if token:
-                        tool_entries.append(token)
-            tools_text = "; ".join(tool_entries) if tool_entries else "(not provided)"
-            instruction_preview = str(agent.get("instruction_preview", "")).strip() or "(not provided)"
-            lines.append(
-                f"- name: {name}\n"
-                f"  description: {desc}\n"
-                f"  capabilities: {caps}\n"
-                f"  tools: {tools_text}\n"
-                f"  instruction_preview: {instruction_preview}"
-            )
-        agents_desc = "\n".join(lines) or "(none)"
-
+        agent_context_text = _build_agent_review_context(
+            available_agents=available_agents,
+            activated_agent_cards=activated_agent_cards,
+        )
         latest_step = latest_result.get("workflow_step")
         latest_agent = str(latest_result.get("agent", "UnknownAgent"))
         latest_status = "ok" if latest_result.get("ok") else "error"
@@ -1447,7 +1623,6 @@ async def _async_review_collaboration_progress_with_main_agent(
         completed_text = _format_prior_results_for_handoff(completed_results)
         pending_text = _format_remaining_steps(pending_steps)
         needs_text = "\n".join(f"- {item}" for item in open_needs) if open_needs else "(none)"
-        activated_cards_text = _format_agent_card_snapshots(activated_agent_cards)
 
         prompt = (
             "You are the main coordinator reviewing multi-agent progress.\n"
@@ -1486,28 +1661,18 @@ async def _async_review_collaboration_progress_with_main_agent(
             f"Completed outputs so far:\n{completed_text}\n\n"
             f"Current open needs:\n{needs_text}\n\n"
             f"Current pending steps:\n{pending_text}\n\n"
-            f"Activated agent cards so far:\n{activated_cards_text}\n\n"
-            f"Available agents:\n{agents_desc}\n"
+            f"Available agents and cards:\n{agent_context_text}\n"
         )
 
-        session = await runner.session_service.create_session(
-            app_name=runner.app_name,
-            user_id="event-manager-main-replanner",
+        raw_text = _run_orchestrator_prompt(
+            provider=provider,
+            agent_meta=main_agent,
+            task="main-review-progress",
+            prompt=prompt,
+            model_name=model_name,
+            reasoning_effort=reasoning_effort,
+            timeout_sec=timeout_sec,
         )
-        new_message = types.Content(role="user", parts=[types.Part(text=prompt)])
-
-        chunks: List[str] = []
-        async for event in runner.run_async(
-            user_id=session.user_id,
-            session_id=session.id,
-            new_message=new_message,
-        ):
-            if event.content and event.content.parts:
-                text = "".join(part.text or "" for part in event.content.parts).strip()
-                if text:
-                    chunks.append(text)
-
-        raw_text = "\n".join(chunks).strip()
         parsed = _extract_json_object(raw_text) or {}
 
         additional_needs: List[str] = []
@@ -1549,42 +1714,12 @@ async def _async_review_collaboration_progress_with_main_agent(
             "updated_steps": [],
             "reason": "replan_review_failed",
         }
-    finally:
-        await runner.close()
 
 
-def _review_collaboration_progress_with_main_agent(
+def _handle_collaboration_failure_with_main_agent(
     *,
-    main_agent: Any,
-    available_agents: List[Dict[str, Any]],
-    activated_agent_cards: List[Dict[str, Any]],
-    user_input: str,
-    conversation_history: str,
-    raw_plan: str,
-    completed_results: List[Dict[str, Any]],
-    latest_result: Dict[str, Any],
-    pending_steps: List[Dict[str, Any]],
-    open_needs: List[str],
-) -> Dict[str, Any]:
-    return _run_coroutine_sync(
-        _async_review_collaboration_progress_with_main_agent(
-            main_agent=main_agent,
-            available_agents=available_agents,
-            activated_agent_cards=activated_agent_cards,
-            user_input=user_input,
-            conversation_history=conversation_history,
-            raw_plan=raw_plan,
-            completed_results=completed_results,
-            latest_result=latest_result,
-            pending_steps=pending_steps,
-            open_needs=open_needs,
-        )
-    )
-
-
-async def _async_handle_collaboration_failure_with_main_agent(
-    *,
-    main_agent: Any,
+    provider: LLMProvider,
+    main_agent: Dict[str, Any] | Any,
     available_agents: List[Dict[str, Any]],
     activated_agent_cards: List[Dict[str, Any]],
     user_input: str,
@@ -1594,8 +1729,14 @@ async def _async_handle_collaboration_failure_with_main_agent(
     failed_result: Dict[str, Any],
     pending_steps: List[Dict[str, Any]],
     open_needs: List[str],
+    model_name: str,
+    reasoning_effort: str,
+    timeout_sec: int | None = None,
 ) -> Dict[str, Any]:
-    runner = InMemoryRunner(agent=main_agent, app_name="main-collaboration-failure-handler")
+    agent_context_text = _build_agent_review_context(
+        available_agents=available_agents,
+        activated_agent_cards=activated_agent_cards,
+    )
     failed_step = failed_result.get("workflow_step")
     failed_agent = str(failed_result.get("agent", "UnknownAgent"))
     failed_error = str(failed_result.get("error", "Unknown error")).strip()
@@ -1611,39 +1752,9 @@ async def _async_handle_collaboration_failure_with_main_agent(
         direction="outbound",
     )
     try:
-        lines: List[str] = []
-        for agent in available_agents:
-            name = str(agent.get("name", "UnknownAgent"))
-            desc = str(agent.get("description", "")).strip()
-            caps = ", ".join(str(c) for c in agent.get("capabilities", []))
-            tool_entries: List[str] = []
-            for tool in agent.get("tools", []):
-                if isinstance(tool, dict):
-                    tool_name = str(tool.get("name", "")).strip()
-                    tool_desc = str(tool.get("description", "")).strip()
-                    if tool_name and tool_desc:
-                        tool_entries.append(f"{tool_name}: {tool_desc}")
-                    elif tool_name:
-                        tool_entries.append(tool_name)
-                elif isinstance(tool, str):
-                    token = tool.strip()
-                    if token:
-                        tool_entries.append(token)
-            tools_text = "; ".join(tool_entries) if tool_entries else "(not provided)"
-            instruction_preview = str(agent.get("instruction_preview", "")).strip() or "(not provided)"
-            lines.append(
-                f"- name: {name}\n"
-                f"  description: {desc}\n"
-                f"  capabilities: {caps}\n"
-                f"  tools: {tools_text}\n"
-                f"  instruction_preview: {instruction_preview}"
-            )
-        agents_desc = "\n".join(lines) or "(none)"
-
         completed_text = _format_prior_results_for_handoff(results_so_far)
         pending_text = _format_remaining_steps(pending_steps)
         needs_text = "\n".join(f"- {item}" for item in open_needs) if open_needs else "(none)"
-        activated_cards_text = _format_agent_card_snapshots(activated_agent_cards)
 
         prompt = (
             "You are the main coordinator handling an interrupted workflow.\n"
@@ -1681,28 +1792,18 @@ async def _async_handle_collaboration_failure_with_main_agent(
             f"Execution output so far:\n{completed_text}\n\n"
             f"Current open needs:\n{needs_text}\n\n"
             f"Current pending steps:\n{pending_text}\n\n"
-            f"Activated agent cards so far:\n{activated_cards_text}\n\n"
-            f"Available agents:\n{agents_desc}\n"
+            f"Available agents and cards:\n{agent_context_text}\n"
         )
 
-        session = await runner.session_service.create_session(
-            app_name=runner.app_name,
-            user_id="event-manager-main-failure-handler",
+        raw_text = _run_orchestrator_prompt(
+            provider=provider,
+            agent_meta=main_agent,
+            task="main-handle-failure",
+            prompt=prompt,
+            model_name=model_name,
+            reasoning_effort=reasoning_effort,
+            timeout_sec=timeout_sec,
         )
-        new_message = types.Content(role="user", parts=[types.Part(text=prompt)])
-
-        chunks: List[str] = []
-        async for event in runner.run_async(
-            user_id=session.user_id,
-            session_id=session.id,
-            new_message=new_message,
-        ):
-            if event.content and event.content.parts:
-                text = "".join(part.text or "" for part in event.content.parts).strip()
-                if text:
-                    chunks.append(text)
-
-        raw_text = "\n".join(chunks).strip()
         parsed = _extract_json_object(raw_text) or {}
 
         decision = str(parsed.get("decision", "abort")).strip().lower()
@@ -1737,41 +1838,11 @@ async def _async_handle_collaboration_failure_with_main_agent(
             "user_message": "작업 중 오류가 발생해 진행을 중단했습니다. 잠시 후 다시 시도해 주세요.",
             "reason": "failure_review_failed",
         }
-    finally:
-        await runner.close()
-
-
-def _handle_collaboration_failure_with_main_agent(
-    *,
-    main_agent: Any,
-    available_agents: List[Dict[str, Any]],
-    activated_agent_cards: List[Dict[str, Any]],
-    user_input: str,
-    conversation_history: str,
-    raw_plan: str,
-    results_so_far: List[Dict[str, Any]],
-    failed_result: Dict[str, Any],
-    pending_steps: List[Dict[str, Any]],
-    open_needs: List[str],
-) -> Dict[str, Any]:
-    return _run_coroutine_sync(
-        _async_handle_collaboration_failure_with_main_agent(
-            main_agent=main_agent,
-            available_agents=available_agents,
-            activated_agent_cards=activated_agent_cards,
-            user_input=user_input,
-            conversation_history=conversation_history,
-            raw_plan=raw_plan,
-            results_so_far=results_so_far,
-            failed_result=failed_result,
-            pending_steps=pending_steps,
-            open_needs=open_needs,
-        )
-    )
 
 
 def _run_collaboration_workflow(
     *,
+    provider: LLMProvider,
     main_agent: Any,
     available_agents: List[Dict[str, Any]],
     workflow_id: str,
@@ -1779,6 +1850,11 @@ def _run_collaboration_workflow(
     steps: List[Dict[str, Any]],
     user_input: str,
     conversation_history: str,
+    orchestrator_model: str,
+    orchestrator_reasoning_effort: str,
+    subagent_model: str,
+    subagent_reasoning_effort: str,
+    provider_timeout_sec: int | None = None,
 ) -> List[Dict[str, Any]]:
     results: List[Dict[str, Any]] = []
     pending_steps: List[Dict[str, Any]] = list(steps)
@@ -1829,7 +1905,14 @@ def _run_collaboration_workflow(
             direction="outbound",
         )
 
-        result = _execute_single_agent(step["agent_meta"], step_input)
+        result = _execute_single_agent(
+            step["agent_meta"],
+            step_input,
+            provider=provider,
+            subagent_model=subagent_model,
+            subagent_reasoning_effort=subagent_reasoning_effort,
+            provider_timeout_sec=provider_timeout_sec,
+        )
         enriched = dict(result)
         enriched["workflow_step"] = step_counter
         enriched["goal"] = goal
@@ -1875,6 +1958,7 @@ def _run_collaboration_workflow(
 
         if not enriched.get("ok"):
             failure_review = _handle_collaboration_failure_with_main_agent(
+                provider=provider,
                 main_agent=main_agent,
                 available_agents=available_agents,
                 activated_agent_cards=activated_agent_cards,
@@ -1885,6 +1969,9 @@ def _run_collaboration_workflow(
                 failed_result=enriched,
                 pending_steps=pending_steps,
                 open_needs=open_needs,
+                model_name=orchestrator_model,
+                reasoning_effort=orchestrator_reasoning_effort,
+                timeout_sec=provider_timeout_sec,
             )
 
             root_cause = str(failure_review.get("root_cause", "")).strip()
@@ -1942,6 +2029,7 @@ def _run_collaboration_workflow(
             break
 
         review = _review_collaboration_progress_with_main_agent(
+            provider=provider,
             main_agent=main_agent,
             available_agents=available_agents,
             activated_agent_cards=activated_agent_cards,
@@ -1952,6 +2040,9 @@ def _run_collaboration_workflow(
             latest_result=enriched,
             pending_steps=pending_steps,
             open_needs=open_needs,
+            model_name=orchestrator_model,
+            reasoning_effort=orchestrator_reasoning_effort,
+            timeout_sec=provider_timeout_sec,
         )
 
         for item in review.get("additional_needs", []):
@@ -2053,6 +2144,13 @@ def execute_plan(
     main_agent: Any,
     available_agents: List[Dict[str, Any]],
     context: Dict[str, Any] | None = None,
+    *,
+    provider: LLMProvider,
+    orchestrator_model: str,
+    orchestrator_reasoning_effort: str,
+    subagent_model: str,
+    subagent_reasoning_effort: str,
+    provider_timeout_sec: int | None = None,
 ) -> Any:
     raw_plan = str(plan.get("raw_plan", ""))
     user_input = str(plan.get("meta", {}).get("user_input", ""))
@@ -2113,6 +2211,7 @@ def execute_plan(
             },
         )
         results = _run_collaboration_workflow(
+            provider=provider,
             main_agent=main_agent,
             available_agents=executable_agents,
             workflow_id=workflow_id,
@@ -2120,6 +2219,11 @@ def execute_plan(
             steps=collaboration_steps,
             user_input=user_input,
             conversation_history=conversation_history,
+            orchestrator_model=orchestrator_model,
+            orchestrator_reasoning_effort=orchestrator_reasoning_effort,
+            subagent_model=subagent_model,
+            subagent_reasoning_effort=subagent_reasoning_effort,
+            provider_timeout_sec=provider_timeout_sec,
         )
         formatted = _format_execution_output(raw_plan=raw_plan, results=results)
         final_summary = _summarize_collaboration_with_main_agent(
@@ -2128,6 +2232,10 @@ def execute_plan(
             conversation_history=conversation_history,
             raw_plan=raw_plan,
             results=results,
+            provider=provider,
+            model_name=orchestrator_model,
+            reasoning_effort=orchestrator_reasoning_effort,
+            timeout_sec=provider_timeout_sec,
         )
         final_summary = _ensure_summary_agent_sections(final_summary, results)
         if final_summary:
@@ -2159,6 +2267,7 @@ def execute_plan(
             },
         )
         results = _run_collaboration_workflow(
+            provider=provider,
             main_agent=main_agent,
             available_agents=executable_agents,
             workflow_id=workflow_id,
@@ -2166,6 +2275,11 @@ def execute_plan(
             steps=fallback_steps,
             user_input=user_input,
             conversation_history=conversation_history,
+            orchestrator_model=orchestrator_model,
+            orchestrator_reasoning_effort=orchestrator_reasoning_effort,
+            subagent_model=subagent_model,
+            subagent_reasoning_effort=subagent_reasoning_effort,
+            provider_timeout_sec=provider_timeout_sec,
         )
         formatted = _format_execution_output(raw_plan=raw_plan, results=results)
         final_summary = _summarize_collaboration_with_main_agent(
@@ -2174,6 +2288,10 @@ def execute_plan(
             conversation_history=conversation_history,
             raw_plan=raw_plan,
             results=results,
+            provider=provider,
+            model_name=orchestrator_model,
+            reasoning_effort=orchestrator_reasoning_effort,
+            timeout_sec=provider_timeout_sec,
         )
         final_summary = _ensure_summary_agent_sections(final_summary, results)
         if final_summary:
@@ -2188,7 +2306,7 @@ def execute_plan(
             "a2a_execution_selected",
             {"agent": str(a2a_agents[0].get("name", "")), "base_url": a2a_agents[0].get("base_url", "")},
         )
-        return _execute_single_a2a_agent(a2a_agents[0], agent_input)
+        return _execute_single_a2a_agent(a2a_agents[0], user_input)
 
     fallback = raw_plan or "No plan was generated."
     log_event("event_manager", "execute_plan_fallback", {"result": fallback})

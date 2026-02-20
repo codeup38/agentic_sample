@@ -3,8 +3,6 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
-from google.adk.agents import LlmAgent
-
 from agent.tool.slack_mcp_tool import slack_post_message
 from mcp_local.client import call_mcp_tool
 from system_logger import log_event, log_exception
@@ -47,10 +45,12 @@ def scrape_sns_with_mcp(keyword: str) -> str:
         raise
 
 
-sns_agent = LlmAgent(
-    name="SocialMediaAnalyst",
-    model="gemini-2.0-flash",
-    instruction=(
+sns_agent = {
+    "name": "SocialMediaAnalyst",
+    "type": "local",
+    "model": "gpt-5.3-codex",
+    "description": "SNS post collection and signal summarization via MCP tools.",
+    "instruction": (
         "You are a social media analysis specialist.\n"
         "Specialization-first policy: SNS/social signal tasks are your primary responsibility.\n"
         "Decide search angle and semantic scope yourself; do not rely on fixed keyword templates.\n\n"
@@ -68,11 +68,20 @@ sns_agent = LlmAgent(
         "   - `Additional Needs:` followed by bullet lines in format `[TargetAgentName] request`.\n"
         "8) Keep output concise and actionable."
     ),
-    tools=[
+    "tools": [
         scrape_sns_with_mcp,
         slack_post_message,
     ],
-)
+    "tool_functions": {
+        "scrape_sns_with_mcp": scrape_sns_with_mcp,
+        "slack_post_message": slack_post_message,
+    },
+    "capabilities": [
+        "sns_search",
+        "sns_summary",
+        "slack_post",
+    ],
+}
 
 
 __all__ = ["scrape_sns_with_mcp", "sns_agent"]

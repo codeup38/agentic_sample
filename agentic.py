@@ -4,13 +4,14 @@ import importlib
 import os
 import json
 from pathlib import Path
+import types
 from typing import Any, Dict, List, Tuple
-
-from google.adk.agents import LlmAgent
 
 from planner import plan_with_main_agent
 from event_manager import execute_plan
+from config import load_codex_provider_settings, load_llm_config
 from session_store import get_or_create_session
+from llm.codex_provider import create_codex_provider
 from system_logger import (
     enable_a2a_package_logging,
     initialize_process_logging,
@@ -51,18 +52,31 @@ def _load_env_file() -> None:
     )
 
 
-def create_main_agent() -> LlmAgent:
-    agent = LlmAgent(
-        name="MainAgent",
-        model="gemini-2.0-flash",
-        instruction=(
-            "당신은 멀티 에이전트 시스템의 메인 코디네이터입니다. "
-            "사용자 요청을 이해하고 필요한 경우 다른 에이전트 활용 계획을 세웁니다."
-        ),
-        tools=[],
+def create_main_agent(model_name: str | None = None, reasoning_effort: str | None = None) -> Dict[str, Any]:
+    instruction = (
+        "당신은 멀티 에이전트 시스템의 메인 코디네이터입니다. "
+        "사용자 요청을 이해하고 필요한 경우 다른 에이전트 활용 계획을 세웁니다."
     )
-    log_event("main_agent", "created", {"name": "MainAgent", "model": "gemini-2.0-flash"})
-    return agent
+    meta = {
+        "name": "MainAgent",
+        "model": str(model_name or "gpt-5.3-codex").strip(),
+        "reasoning_effort": str(reasoning_effort or "medium").strip(),
+        "instruction": instruction,
+        "type": "local",
+        "tools": [],
+        "capabilities": ["planning", "routing", "coordination", "collaboration"],
+        "instruction_preview": _doc_preview(instruction, max_len=300),
+    }
+    log_event(
+        "main_agent",
+        "created",
+        {
+            "name": meta["name"],
+            "model": meta["model"],
+            "reasoning_effort": meta["reasoning_effort"],
+        },
+    )
+    return meta
 
 
 def _load_available_agents_from_cards() -> List[Dict[str, Any]]:
@@ -107,31 +121,51 @@ def _doc_preview(value: str, max_len: int = 220) -> str:
     return compact[:max_len] + "..."
 
 
+def _normalize_tool_description(candidate: Any) -> Dict[str, str]:
+    if isinstance(candidate, dict):
+        name = str(candidate.get("name", "")).strip()
+        doc = str(candidate.get("description", "") or "").strip()
+        if doc:
+            return {"name": name, "description": _doc_preview(doc)}
+        return {"name": name, "description": ""}
+    if isinstance(candidate, str):
+        token = candidate.strip()
+        if token:
+            return {"name": token, "description": ""}
+        return {"name": "", "description": ""}
+    name = str(getattr(candidate, "name", "")).strip()
+    if not name:
+        name = str(getattr(candidate, "__name__", "")).strip()
+    if not name:
+        name = str(candidate).strip()
+    if not name:
+        return {"name": "", "description": ""}
+    doc = str(getattr(candidate, "description", "") or "").strip()
+    if not doc:
+        doc = str(getattr(candidate, "__doc__", "") or "").strip()
+    return {"name": name, "description": _doc_preview(doc) if doc else ""}
+
+
 def _extract_tool_metadata(agent_obj: Any) -> List[Dict[str, str]]:
-    tools = getattr(agent_obj, "tools", []) or []
+    tools = []
+    if isinstance(agent_obj, dict):
+        tools = agent_obj.get("tools", [])
+    else:
+        tools = getattr(agent_obj, "tools", []) or []
     extracted: List[Dict[str, str]] = []
     seen_names: set[str] = set()
     for tool in tools:
         try:
-            name = str(getattr(tool, "name", "")).strip()
-            if not name:
-                name = str(getattr(tool, "__name__", "")).strip()
-            if not name:
-                name = str(tool).strip()
-            if not name:
+            item = _normalize_tool_description(tool)
+            name = str(item.get("name", "")).strip()
+            if not name or name in seen_names:
                 continue
             key = name.lower()
-            if key in seen_names:
-                continue
             seen_names.add(key)
-
-            doc = str(getattr(tool, "description", "") or "").strip()
-            if not doc:
-                doc = str(getattr(tool, "__doc__", "") or "").strip()
             extracted.append(
                 {
                     "name": name,
-                    "description": _doc_preview(doc) if doc else "",
+                    "description": str(item.get("description", "")).strip(),
                 }
             )
         except Exception:
@@ -179,13 +213,30 @@ def _build_runtime_local_agent_metadata(
     attr_name: str,
     agent_obj: Any,
 ) -> Dict[str, Any]:
-    display_name = str(getattr(agent_obj, "name", "") or attr_name).strip() or attr_name
-    instruction = str(getattr(agent_obj, "instruction", "") or "").strip()
+    display_name = (
+        str(agent_obj.get("name", "")).strip()
+        if isinstance(agent_obj, dict)
+        else str(getattr(agent_obj, "name", "") or attr_name).strip()
+    ) or attr_name
+    instruction = (
+        str(agent_obj.get("instruction", "") or "").strip()
+        if isinstance(agent_obj, dict)
+        else str(getattr(agent_obj, "instruction", "") or "").strip()
+    )
     tools = _extract_tool_metadata(agent_obj)
     tool_names = [str(item.get("name", "")).strip() for item in tools if str(item.get("name", "")).strip()]
-    description = _doc_preview(instruction, max_len=180) if instruction else (
-        f"Discovered local agent from {module_name}.{attr_name}"
+    description = (
+        str(agent_obj.get("description", "")).strip()
+        if isinstance(agent_obj, dict) and str(agent_obj.get("description", "")).strip()
+        else (
+            _doc_preview(instruction, max_len=180)
+            if instruction
+            else f"Discovered local agent from {module_name}.{attr_name}"
+        )
     )
+    capabilities: List[str] = []
+    if isinstance(agent_obj, dict):
+        capabilities = [str(item).strip() for item in agent_obj.get("capabilities", []) if str(item).strip()]
 
     return {
         "name": display_name,
@@ -194,8 +245,13 @@ def _build_runtime_local_agent_metadata(
         "attr": attr_name,
         "description": description,
         "tools": tools,
-        "capabilities": _derive_capabilities(existing=[], agent_name=display_name, tool_names=tool_names),
+        "capabilities": _derive_capabilities(
+            existing=capabilities,
+            agent_name=display_name,
+            tool_names=tool_names,
+        ),
         "instruction_preview": _doc_preview(instruction, max_len=300) if instruction else "",
+        "instruction": instruction,
     }
 
 
@@ -218,7 +274,10 @@ def _discover_local_agents_from_runtime() -> List[Dict[str, Any]]:
             continue
 
         for attr_name, candidate in vars(module).items():
-            if not isinstance(candidate, LlmAgent):
+            if _is_internal_attribute(attr_name):
+                continue
+            is_local_dict = isinstance(candidate, dict)
+            if not is_local_dict and not _extracts_agent_like(attr_name=attr_name, candidate=candidate):
                 continue
             pair = (module_name, attr_name)
             if pair in seen_pairs:
@@ -242,6 +301,35 @@ def _discover_local_agents_from_runtime() -> List[Dict[str, Any]]:
         },
     )
     return discovered
+
+
+def _is_internal_attribute(attr_name: str) -> bool:
+    name = str(attr_name or "").strip()
+    if not name:
+        return True
+    return name.startswith("_")
+
+
+def _extracts_agent_like(*, attr_name: str, candidate: Any) -> bool:
+    if _is_internal_attribute(attr_name):
+        return False
+
+    if isinstance(candidate, dict):
+        return any(key in candidate for key in ("name", "instruction", "description", "tools", "tool_functions"))
+
+    if candidate is None:
+        return False
+    if isinstance(candidate, (str, bytes, int, float, bool, complex, tuple, list, set, frozenset, type, types.ModuleType)):
+        return False
+    if callable(candidate):
+        return False
+
+    if not any(hasattr(candidate, key) for key in ("name", "instruction", "description")):
+        return False
+    if not any(hasattr(candidate, key) for key in ("tools", "capabilities", "model", "tool_functions")):
+        return False
+
+    return True
 
 
 def _merge_agent_metadata_with_runtime_discovery(
@@ -281,8 +369,7 @@ def _merge_agent_metadata_with_runtime_discovery(
             continue
 
         current = dict(merged[match_idx])
-        if not str(current.get("type", "")).strip():
-            current["type"] = "local"
+        current["type"] = "local"
         if not str(current.get("module", "")).strip():
             current["module"] = module_key
         if not str(current.get("attr", "")).strip():
@@ -362,6 +449,8 @@ def _enrich_available_agents_with_runtime_metadata(
             runtime_instruction_preview = str(runtime_meta.get("instruction_preview", "")).strip()
             if runtime_instruction_preview:
                 item["instruction_preview"] = runtime_instruction_preview
+            if not str(item.get("instruction", "")).strip():
+                item["instruction"] = str(runtime_meta.get("instruction", "")).strip()
             log_event(
                 "agentic",
                 "agent_runtime_metadata_enriched",
@@ -388,6 +477,9 @@ def run_main_agent(user_input: str, session_id: str = "default") -> str:
     initialize_process_logging()
     _load_env_file()
     enable_a2a_package_logging(os.getenv("A2A_PACKAGE_LOG_LEVEL", "INFO"))
+    llm_config = load_llm_config()
+    codex_settings = load_codex_provider_settings()
+    provider = create_codex_provider(codex_settings)
     log_event(
         "main_agent",
         "run_started",
@@ -397,8 +489,18 @@ def run_main_agent(user_input: str, session_id: str = "default") -> str:
     try:
         session = get_or_create_session(session_id)
         session.add_user_turn(user_input)
+        provider_mode = llm_config.llm_provider.strip().lower() or "codex"
+        if provider_mode != "codex":
+            log_event(
+                "agentic",
+                "provider_legacy_setting_ignored",
+                {"llm_provider": provider_mode, "effective_provider": "codex"},
+            )
 
-        main_agent = create_main_agent()
+        main_agent = create_main_agent(
+            model_name=llm_config.orchestrator_model,
+            reasoning_effort=llm_config.orchestrator_reasoning_effort,
+        )
         configured_agents = _load_available_agents_from_cards()
         discovered_local_agents = _discover_local_agents_from_runtime()
         available_agents = _merge_agent_metadata_with_runtime_discovery(
@@ -424,6 +526,10 @@ def run_main_agent(user_input: str, session_id: str = "default") -> str:
             main_agent=main_agent,
             available_agents=available_agents,
             context=planning_context,
+            provider=provider,
+            model_name=llm_config.orchestrator_model,
+            reasoning_effort=llm_config.orchestrator_reasoning_effort,
+            timeout_sec=llm_config.timeout_sec,
         )
         log_event("main_agent", "plan_generated", {"session_id": session_id, "plan": plan})
 
@@ -432,6 +538,12 @@ def run_main_agent(user_input: str, session_id: str = "default") -> str:
             main_agent=main_agent,
             available_agents=available_agents,
             context=planning_context,
+            provider=provider,
+            orchestrator_model=llm_config.orchestrator_model,
+            orchestrator_reasoning_effort=llm_config.orchestrator_reasoning_effort,
+            subagent_model=llm_config.subagent_model,
+            subagent_reasoning_effort=llm_config.subagent_reasoning_effort,
+            provider_timeout_sec=llm_config.timeout_sec,
         )
 
         result_text = str(result)
