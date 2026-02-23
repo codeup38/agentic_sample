@@ -547,6 +547,14 @@ def run_main_agent(user_input: str, session_id: str = "default") -> str:
         )
 
         result_text = str(result)
+        session.add_workflow_context(
+            {
+                "raw_plan": str(plan.get("raw_plan", "")),
+                "routing_hint": plan.get("meta", {}).get("routing_hint", {}),
+                "collaboration_plan": plan.get("meta", {}).get("collaboration_plan", {}),
+                "execution_output": result_text,
+            }
+        )
         log_event(
             "main_agent",
             "execution_completed",
